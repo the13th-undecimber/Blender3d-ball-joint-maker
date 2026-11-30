@@ -1,9 +1,13 @@
-# joint.py - Creating joints, updating previews, cutouts and the edited joint
+# joint.py - Creating joints, updating previews, cutouts / entries and the edited joint
 #
 # Parts (parent / child):
-#   Ball ─┬─ Stem ── StemCutter
-#         ├─ BallCutter
-#         └─ Cutout
+#   Single joint                 Double joint
+#   Ball ─┬─ Stem ── StemCutter  Ball ─┬─ Link (STEM role, Stretch To the child ball) ── LinkCutter
+#         ├─ BallCutter                ├─ ChildBall ── ChildBallCutter ─┬─ ChildCutout
+#         ├─ Cutout                    │                                └─ ChildEntry
+#         └─ Entry                     ├─ BallCutter, Cutout, Entry
+#
+# The child ball can be moved freely with G (or by its Distance value); the link follows it.
 #
 # How values are kept:
 #   Each joint has its own shape values, stored on its collection. Joints never share values.
@@ -13,8 +17,10 @@
 #   Position and rotation live on the objects, not in the values. Update Preview only replaces
 #   mesh data, so transforms, parenting and target modifiers stay as they are.
 
+import math
+
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 from . import booleans, core, shapes
 
@@ -38,6 +44,21 @@ def params_for(index):
 def joint_data(index):
     coll = core.joint_collection(index)
     return coll.bjg if coll is not None else None
+
+
+def is_double(index):
+    data = joint_data(index)
+    return data is not None and data.joint_type == 'DOUBLE'
+
+
+def displayed_type(scene):
+    """Type of the edited joint, or of the next new joint when none is edited."""
+    idx = edited_index(scene)
+    if idx is not None:
+        data = joint_data(idx)
+        if data is not None:
+            return data.joint_type
+    return scene.bjg.new_joint_type
 
 
 def displayed_params(scene):
@@ -95,9 +116,13 @@ def joint_state(index):
         state = "editing"
     if core.part(index, 'BALL_CUTTER') is None:
         state += ", finalized"
-    targets = booleans.targets_using(index)
-    names = ", ".join(t.name for t in targets) if targets else "none"
-    return state, names
+    def names(side):
+        targets = booleans.targets_using(index, side)
+        return ", ".join(t.name for t in targets) if targets else "none"
+
+    if is_double(index):
+        return state, f"parent: {names('PARENT')} / child: {names('CHILD')}"
+    return state, names('PARENT')
 
 
 # ------------------------------------------------------------
@@ -112,28 +137,94 @@ def _spawn_location(context):
     return context.scene.cursor.location.copy()
 
 
-def _make_cutters(coll, index, p, ball, stem):
-    ball_cutter = core.part(index, 'BALL_CUTTER')
-    stem_cutter = core.part(index, 'STEM_CUTTER')
-    bc_mesh = shapes.cutter_mesh(ball.data, core.world_matrix(ball).to_scale(), p.clearance,
-                                 core.part_name(index, 'BALL_CUTTER'))
-    sc_mesh = shapes.cutter_mesh(stem.data, core.world_matrix(stem).to_scale(), p.clearance,
-                                 core.part_name(index, 'STEM_CUTTER'))
-    if ball_cutter is None:
-        ball_cutter = core.new_part(coll, index, 'BALL_CUTTER', bc_mesh)
+def _put(coll, index, role, mesh, parent, local):
+    """Create the part under `parent` at `local`, or only replace its mesh if it already exists
+    (so its position and rotation are kept)."""
+    obj = core.part(index, role)
+    if obj is None:
+        obj = core.new_part(coll, index, role, mesh)
+        core.set_parent(obj, parent, local)
     else:
-        core.replace_mesh(ball_cutter, bc_mesh)
-    if stem_cutter is None:
-        stem_cutter = core.new_part(coll, index, 'STEM_CUTTER', sc_mesh)
+        core.replace_mesh(obj, mesh)
+    return obj
+
+
+def _cutter(coll, index, role, base, clearance, round_xy=False):
+    mesh = shapes.cutter_mesh(base.data, core.world_matrix(base).to_scale(), clearance,
+                              core.part_name(index, role), round_xy)
+    obj = core.part(index, role)
+    if obj is None:
+        obj = core.new_part(coll, index, role, mesh)
     else:
-        core.replace_mesh(stem_cutter, sc_mesh)
-    # Cutters always follow their base part exactly
-    core.set_parent(ball_cutter, ball)
-    core.set_parent(stem_cutter, stem)
+        core.replace_mesh(obj, mesh)
+    core.set_parent(obj, base)   # cutters always follow their base part exactly
+    return obj
+
+
+def _make_cutters(coll, index, p, ball, stem, child=None):
+    ball_cutter = _cutter(coll, index, 'BALL_CUTTER', ball, p.clearance, p.ball_shape != 'CUBE')
+    stem_cutter = _cutter(coll, index, 'STEM_CUTTER', stem, p.clearance)
     booleans.set_boolean(ball_cutter, booleans.CUTTER_UNION, stem_cutter, 'UNION')
+    if child is not None:
+        child_cutter = _cutter(coll, index, 'CHILD_BALL_CUTTER', child, p.clearance,
+                               p.child_ball_shape != 'CUBE')
+        booleans.set_boolean(child_cutter, booleans.CUTTER_UNION, stem_cutter, 'UNION')
+    for role in booleans.EXTRA_UNIONS:          # keep the cutouts / entries merged in
+        booleans.link_extra(index, role)
 
 
-def create_joint(context):
+LINK_REST = Matrix.Rotation(-math.pi / 2.0, 4, 'X')   # link's +Y points at the child ball (-Z)
+FOLLOW_CONSTRAINT = "BJG_Follow_ChildBall"
+
+
+def _setup_link(link, child, distance):
+    link.matrix_basis = LINK_REST.copy()
+    con = link.constraints.get(FOLLOW_CONSTRAINT)
+    if con is None:
+        con = link.constraints.new('STRETCH_TO')
+        con.name = FOLLOW_CONSTRAINT
+    con.target = child
+    con.rest_length = distance
+    con.volume = 'NO_VOLUME'
+    con.keep_axis = 'PLANE_X'
+
+
+def _build(scene, index, spawn=None):
+    """Create the joint's parts, or rebuild their meshes from the values."""
+    coll = core.ensure_joint_collection(scene, index)
+    data = coll.bjg
+    p = data.params
+    n = core.part_name
+
+    ball = _put(coll, index, 'BALL', shapes.ball_mesh(p, n(index, 'BALL')), None, None)
+    if spawn is not None:
+        ball.matrix_world = Matrix.Translation(spawn)
+
+    child = None
+    if data.joint_type == 'DOUBLE':
+        child = _put(coll, index, 'CHILD_BALL', shapes.ball_mesh(shapes.ChildView(p), n(index, 'CHILD_BALL')),
+                     ball, Matrix.Translation((0.0, 0.0, -p.child_distance)))
+        distance = max(data.distance, 0.01)
+        stem = _put(coll, index, 'STEM', shapes.link_mesh(p, distance, n(index, 'STEM')), ball, LINK_REST)
+        _setup_link(stem, child, distance)
+    else:
+        stem = _put(coll, index, 'STEM', shapes.stem_mesh(p, n(index, 'STEM')), ball, None)
+
+    booleans.set_boolean(ball, booleans.MALE_UNION, stem, 'UNION')
+    if child is not None:
+        booleans.set_boolean(ball, booleans.CHILD_UNION, child, 'UNION')
+    _make_cutters(coll, index, p, ball, stem, child)
+
+    for role in EXTRAS:   # cutouts / entries that are on
+        obj = core.part(index, role)
+        if obj is not None:
+            core.replace_mesh(obj, _extra_mesh(p, role, n(index, role)))
+    apply_preview_visibility(scene)
+    mark_built(index)
+    return ball
+
+
+def create_joint(context, joint_type=None):
     scene = context.scene
     index = core.free_index()
     if index is None:
@@ -144,19 +235,12 @@ def create_joint(context):
     coll = core.ensure_joint_collection(scene, index)
     data = coll.bjg
     data.params.copy_from(scene.bjg.template)
-    data.has_cutout_matrix = False
-    data.use_cutout = False  # reset when reusing a free slot (no parts yet, so nothing is created)
-    p = data.params
+    data.joint_type = joint_type or scene.bjg.new_joint_type
+    for flag, has_key, _m in EXTRAS.values():   # reset when reusing a free slot
+        setattr(data, has_key, False)
+        setattr(data, flag, False)               # no parts yet, so nothing is created
 
-    ball = core.new_part(coll, index, 'BALL', shapes.ball_mesh(p, core.part_name(index, 'BALL')))
-    ball.matrix_world = Matrix.Translation(_spawn_location(context))
-    stem = core.new_part(coll, index, 'STEM', shapes.stem_mesh(p, core.part_name(index, 'STEM')))
-    core.set_parent(stem, ball)
-    booleans.set_boolean(ball, booleans.MALE_UNION, stem, 'UNION')
-    _make_cutters(coll, index, p, ball, stem)
-    apply_preview_visibility(scene)
-    mark_built(index)
-
+    _build(scene, index, spawn=_spawn_location(context))
     select_joint(context, index)
     return index
 
@@ -166,77 +250,106 @@ def create_joint(context):
 # ------------------------------------------------------------
 def rebuild_joint(context, index):
     """Rebuild the meshes from this joint's values. Returns a message (raises JointError on failure)."""
-    scene = context.scene
-    ball = core.part(index, 'BALL')
-    stem = core.part(index, 'STEM')
     label = core.joint_label(index)
-    if ball is None:
+    if core.part(index, 'BALL') is None:
         raise core.JointError(f"{label}: ball not found")
-    if stem is None:
+    if core.part(index, 'STEM') is None:
         raise core.JointError(f"{label}: the stem has been applied, the shape can no longer be updated")
-
-    coll = core.ensure_joint_collection(scene, index)
-    p = coll.bjg.params
-    core.replace_mesh(ball, shapes.ball_mesh(p, core.part_name(index, 'BALL')))
-    core.replace_mesh(stem, shapes.stem_mesh(p, core.part_name(index, 'STEM')))
-    _make_cutters(coll, index, p, ball, stem)  # recreated if removed by Finalize
-
-    cutout = core.part(index, 'CUTOUT')
-    if cutout is not None:
-        core.replace_mesh(cutout, shapes.cutout_mesh(p, core.part_name(index, 'CUTOUT')))
-
-    apply_preview_visibility(scene)
-    mark_built(index)
+    _build(context.scene, index)   # cutters are recreated if removed by Finalize
     return f"{label} updated"
 
 
 # ------------------------------------------------------------
-# Cutout
+# Cutout and Entry (extra cutters that are children of the ball and follow it)
 # ------------------------------------------------------------
-def _remember_cutout_matrix(index):
-    cutout = core.part(index, 'CUTOUT')
+# role -> (on/off flag, "has remembered matrix" flag, matrix property)
+EXTRAS = {
+    'CUTOUT': ("use_cutout", "has_cutout_matrix", "cutout_matrix"),
+    'ENTRY': ("use_entry", "has_entry_matrix", "entry_matrix"),
+    'CHILD_CUTOUT': ("use_child_cutout", "has_child_cutout_matrix", "child_cutout_matrix"),
+    'CHILD_ENTRY': ("use_child_entry", "has_child_entry_matrix", "child_entry_matrix"),
+}
+CHILD_EXTRAS = ('CHILD_CUTOUT', 'CHILD_ENTRY')
+
+
+def _extra_mesh(p, role, name):
+    values = shapes.ChildView(p) if role in CHILD_EXTRAS else p
+    if role.endswith('CUTOUT'):
+        return shapes.cutout_mesh(values, name)
+    return shapes.entry_mesh(values, name)
+
+
+def _extra_host(index, role):
+    """Object the cutout / entry is parented to. Child-side ones hang on the child ball cutter,
+    which stays in place even after Apply Stem removes the child ball."""
+    return core.part(index, 'CHILD_BALL_CUTTER' if role in CHILD_EXTRAS else 'BALL')
+
+
+def _default_extra_matrix(index, role, host):
+    """Cutouts start centered. In a double joint an entry starts aimed along the link (toward
+    the other ball, where the link leaves the socket); in a single joint it starts along the stem's initial direction (-Z)."""
+    if not role.endswith('ENTRY') or not is_double(index):
+        return Matrix.Identity(4)
+    other = core.part(index, 'BALL' if role in CHILD_EXTRAS else 'CHILD_BALL')
+    if other is None:
+        return Matrix.Identity(4)
+    v = core.world_matrix(host).inverted() @ core.world_matrix(other).translation
+    if v.length < 1e-6:
+        return Matrix.Identity(4)
+    return Vector((0.0, 0.0, -1.0)).rotation_difference(v.normalized()).to_matrix().to_4x4()
+
+
+def _remember_matrix(index, role):
+    obj = core.part(index, role)
     data = joint_data(index)
-    if cutout is None or data is None:
+    if obj is None or data is None:
         return
-    data.cutout_matrix = core.matrix_to_list(cutout.matrix_basis)
-    data.has_cutout_matrix = True
+    _flag, has_key, mat_key = EXTRAS[role]
+    setattr(data, mat_key, core.matrix_to_list(obj.matrix_basis))
+    setattr(data, has_key, True)
 
 
-def _create_cutout(scene, index, ball):
+def _create_extra(scene, index, host, role):
     coll = core.ensure_joint_collection(scene, index)
     data = coll.bjg
-    cutout = core.new_part(coll, index, 'CUTOUT',
-                           shapes.cutout_mesh(data.params, core.part_name(index, 'CUTOUT')))
-    local = core.list_to_matrix(data.cutout_matrix) if data.has_cutout_matrix else Matrix.Identity(4)
-    core.set_parent(cutout, ball, local)
-    # Targets that already have this joint's socket get the cutout as well
-    show = scene.bjg.show_preview
-    for tgt in booleans.targets_using(index, include_cutout=False):
-        booleans.set_boolean(tgt, booleans.cutout_mod_name(index), cutout, 'DIFFERENCE', show)
-    return cutout
+    _flag, has_key, mat_key = EXTRAS[role]
+    obj = core.new_part(coll, index, role, _extra_mesh(data.params, role, core.part_name(index, role)))
+    local = (core.list_to_matrix(getattr(data, mat_key)) if getattr(data, has_key)
+             else _default_extra_matrix(index, role, host))
+    core.set_parent(obj, host, local)
+    booleans.link_extra(index, role)   # targets that use the socket get it automatically
+    return obj
 
 
-def sync_cutout(context, index):
-    """Create or remove the cutout to match the joint's Use Cutout setting."""
+def sync_extra(context, index, role):
+    """Create or remove a cutout / entry to match its Use setting."""
     scene = context.scene
     data = joint_data(index)
     if data is None:
         return
-    ball = core.part(index, 'BALL')
-    cutout = core.part(index, 'CUTOUT')
-    if data.use_cutout and ball is not None and cutout is None:
-        cutout = _create_cutout(scene, index, ball)
+    flag = EXTRAS[role][0]
+    host = _extra_host(index, role)
+    obj = core.part(index, role)
+    if getattr(data, flag) and host is not None and obj is None:
+        obj = _create_extra(scene, index, host, role)
         apply_preview_visibility(scene)
-        if not core.is_hidden(cutout):
-            for obj in context.selected_objects:
-                obj.select_set(False)
-            cutout.select_set(True)
-            context.view_layer.objects.active = cutout
-    elif not data.use_cutout and cutout is not None:
-        _remember_cutout_matrix(index)
-        for tgt in booleans.targets_using(index):
-            booleans.remove_modifier(tgt, booleans.cutout_mod_name(index))
-        core.delete_object(cutout)
+        if not core.is_hidden(obj):
+            for o in context.selected_objects:
+                o.select_set(False)
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+    elif not getattr(data, flag) and obj is not None:
+        _remember_matrix(index, role)
+        booleans.unlink_extra(index, role)
+        core.delete_object(obj)
+
+
+def sync_cutout(context, index):
+    sync_extra(context, index, 'CUTOUT')
+
+
+def sync_entry(context, index):
+    sync_extra(context, index, 'ENTRY')
 
 
 # ------------------------------------------------------------
@@ -256,13 +369,66 @@ def apply_preview_visibility(scene):
 
 
 # ------------------------------------------------------------
-# Finalize (also turns Use Cutout off)
+# Finalize (also turns Use Cutout / Use Entry off)
 # ------------------------------------------------------------
 def finalize_joint(context, index):
     n = booleans.finalize(context, index)
     if n:
         data = joint_data(index)
         if data is not None:
-            data.has_cutout_matrix = False
-            data.use_cutout = False
+            for flag, has_key, _m in EXTRAS.values():
+                setattr(data, has_key, False)
+                setattr(data, flag, False)
     return n
+
+
+# ------------------------------------------------------------
+# Scaling a ball or the stem / link directly (S key) updates the values
+# ------------------------------------------------------------
+SCALE_ROLES = ('BALL', 'CHILD_BALL', 'STEM')
+
+
+def _is_scaled(obj):
+    return any(abs(s - 1.0) > 1e-6 for s in obj.scale)
+
+
+def _strongest(*factors):
+    """The factor that changed most (so scaling one axis, or all, both work)."""
+    return max(factors, key=lambda f: abs(f - 1.0))
+
+
+def scaled_parts():
+    out = []
+    for obj in bpy.data.objects:
+        if core.role_of(obj) in SCALE_ROLES and _is_scaled(obj):
+            idx = core.index_of(obj)
+            if idx is not None and core.part(idx, 'STEM') is not None:   # still editable
+                out.append(obj)
+    return out
+
+
+def take_scale_into_values(context):
+    """Move the scale of directly scaled balls / stems / links into the joint's values, reset the
+    scale to 1 and rebuild. Returns the indices that were rebuilt."""
+    done = set()
+    for obj in scaled_parts():
+        idx = core.index_of(obj)
+        p = params_for(idx)
+        if p is None:
+            continue
+        role = core.role_of(obj)
+        sx, sy, sz = (abs(v) for v in obj.scale)
+        if role == 'BALL':
+            p.ball_radius *= _strongest(sx, sy, sz)
+        elif role == 'CHILD_BALL':
+            p.child_ball_radius *= _strongest(sx, sy, sz)
+        elif is_double(idx):          # link: local Y is its length (set by the distance)
+            p.stem_radius *= _strongest(sx, sz)
+        else:                         # stem: X / Y thickness, Z length
+            p.stem_radius *= _strongest(sx, sy)
+            p.stem_length *= sz
+        obj.scale = (1.0, 1.0, 1.0)
+        done.add(idx)
+    for idx in sorted(done):
+        rebuild_joint(context, idx)
+    return sorted(done)

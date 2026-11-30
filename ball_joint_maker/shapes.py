@@ -52,12 +52,49 @@ def _taper_factors(use_top, top, use_bottom, bottom):
 
 
 # ------------------------------------------------------------
+# Child side of a double joint
+# ------------------------------------------------------------
+class ChildView:
+    """Reads the child ball's values under the normal names (child_ball_radius -> ball_radius,
+    child_use_ball_top_scale -> use_ball_top_scale, ...), so the same mesh functions build both
+    balls. Values without a child version (segments, clearance, stem) are shared."""
+
+    def __init__(self, params):
+        self._p = params
+
+    def __getattr__(self, key):
+        child_key = "child_" + key
+        if child_key in self._p.bl_rna.properties:
+            return getattr(self._p, child_key)
+        return getattr(self._p, key)
+
+
+class _Override:
+    """Values with a few of them replaced."""
+
+    def __init__(self, params, **values):
+        self._p = params
+        self._v = values
+
+    def __getattr__(self, key):
+        if key in self._v:
+            return self._v[key]
+        return getattr(self._p, key)
+
+
+# ------------------------------------------------------------
 # Public functions
 # ------------------------------------------------------------
 def ball_mesh(p, name):
     """Ball centered on the origin. Radius r (cylinder height 2r, cube edge 2r)."""
     bm = bmesh.new()
     _add_unit_primitive(bm, p.ball_shape, p.segments)
+    if p.ball_shape != 'CUBE':
+        # turn by an odd fraction of a segment so the ball's vertical edges never line up with the
+        # stem / link (whole segments), a square stem's corners (45 deg) or the entry (quarter
+        # segment); lined-up edges broke the Boolean
+        bmesh.ops.rotate(bm, cent=(0.0, 0.0, 0.0), verts=bm.verts,
+                         matrix=Matrix.Rotation(2.0 * math.pi * 0.37 / p.segments, 3, 'Z'))
     if p.ball_shape in TAPER_SHAPES:
         _taper(bm, *_taper_factors(p.use_ball_top_scale, p.ball_top_scale,
                                    p.use_ball_bottom_scale, p.ball_bottom_scale))
@@ -82,16 +119,30 @@ def stem_mesh(p, name):
     return _to_mesh(bm, name)
 
 
-def cutter_mesh(base_mesh, world_scale, clearance, name):
+def link_mesh(p, distance, name):
+    """Link of a double joint: the stem shape running from the parent ball center (origin) along +Y
+    for `distance`. The object is rotated so +Y points at the child ball; Stretch To keeps it there."""
+    mesh = stem_mesh(_Override(p, stem_length=max(distance, 0.01), stem_z_offset=0.0), name)
+    mesh.transform(Matrix.Rotation(math.pi / 2.0, 4, 'X'))   # -Z (stem direction) -> +Y
+    mesh.update()
+    return mesh
+
+
+def cutter_mesh(base_mesh, world_scale, clearance, name, round_xy=False):
     """Copy of base_mesh scaled about its bounding-box center so that each axis grows by
     `clearance` (added to the diameter). world_scale is the base object's world scale, so the
-    size is measured in world units."""
+    size is measured in world units. round_xy: the part is round in XY (sphere / cylinder ball),
+    so X and Y use its true diameter rather than the box, which depends on where the vertices sit."""
     bm = bmesh.new()
     bm.from_mesh(base_mesh)
     if bm.verts:
         lo = Vector(tuple(min(v.co[a] for v in bm.verts) for a in range(3)))
         hi = Vector(tuple(max(v.co[a] for v in bm.verts) for a in range(3)))
         center = (lo + hi) * 0.5
+        if round_xy:
+            center.x = center.y = 0.0
+            rxy = max(math.hypot(v.co.x, v.co.y) for v in bm.verts)
+            lo.x, hi.x, lo.y, hi.y = -rxy, rxy, -rxy, rxy
         factors = []
         for a in range(3):
             size = (hi[a] - lo[a]) * abs(world_scale[a])
@@ -99,6 +150,36 @@ def cutter_mesh(base_mesh, world_scale, clearance, name):
         for v in bm.verts:
             d = v.co - center
             v.co = center + Vector((d.x * factors[0], d.y * factors[1], d.z * factors[2]))
+    return _to_mesh(bm, name)
+
+
+def entry_mesh(p, name):
+    """Entry: the opening the ball is pushed through. Starts at the ball center and runs along -Z
+    (the stem direction). The neck keeps its size up to the cavity surface, so the narrowest opening
+    really is `neck`; a cone then widens to `mouth` at the outer end."""
+    ball_d = 2.0 * p.ball_radius
+    neck = 0.5 * ball_d * p.entry_neck
+    cavity = p.ball_radius + 0.5 * p.clearance
+    length = max(p.entry_length, cavity + 0.01)
+    if p.entry_shape == 'CONE':
+        mouth = 0.5 * ball_d * max(p.entry_mouth, p.entry_neck)
+        profile = [(0.0, neck), (-cavity, neck), (-length, mouth)]
+    else:
+        profile = [(0.0, neck), (-length, neck)]
+    segs = max(32, p.segments)
+    bm = bmesh.new()
+    rings = []
+    for z, r in profile:
+        # quarter-segment phase: never lines up with the ball (half) or the stem (zero)
+        rings.append([bm.verts.new((r * math.cos(2 * math.pi * (i + 0.25) / segs),
+                                    r * math.sin(2 * math.pi * (i + 0.25) / segs), z)) for i in range(segs)])
+    for a, b in zip(rings, rings[1:]):
+        for i in range(segs):
+            j = (i + 1) % segs
+            bm.faces.new((a[i], a[j], b[j], b[i]))
+    bm.faces.new(list(reversed(rings[-1])))
+    bm.faces.new(rings[0])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     return _to_mesh(bm, name)
 
 

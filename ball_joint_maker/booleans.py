@@ -1,10 +1,16 @@
 # booleans.py - Adding Boolean previews (non-destructive) and applying them (Apply Stem, Finalize)
 #
 # Modifier names:
-#   Ball        : BJG_Union_Stem        (ball + stem)
-#   Ball cutter : BJG_CutterUnion_Stem  (ball cutter + stem cutter)
+#   Ball        : BJG_Union_Stem        (ball + stem; double joint: + link)
+#                 BJG_Union_ChildBall   (double joint: + child ball)
+#   Ball cutter : BJG_CutterUnion_Stem  (ball cutter + stem / link cutter)
+#                 BJG_CutterUnion_Cutout / BJG_CutterUnion_Entry (+ cutout / entry, when used)
+#   Child ball cutter (double joint): the same three unions with the child cutout / entry
 #   Target      : BJG_Socket_J###       (target - ball cutter)
-#                 BJG_Cutout_J###       (target - cutout)
+#                 BJG_Socket_J###_Child (double joint, child target - child ball cutter)
+#
+# Everything that cuts the target is merged into the ball cutter first, so each target gets a single
+# Boolean. Stacking several Boolean modifiers on the target produced broken (non-manifold) results.
 #
 # Applying does not use bpy.ops: only the wanted modifiers are enabled, the evaluated result is
 # turned into a mesh, and that mesh replaces the object's data.
@@ -14,16 +20,42 @@ import bpy
 from . import core
 
 MALE_UNION = "BJG_Union_Stem"
+CHILD_UNION = "BJG_Union_ChildBall"   # double joints: parent ball + child ball
 CUTTER_UNION = "BJG_CutterUnion_Stem"
-TARGET_PREFIXES = ("BJG_Socket_J", "BJG_Cutout_J")
+TARGET_PREFIXES = ("BJG_Socket_",)
+
+# side -> the cutter that carries everything cutting that side's target
+SIDE_CUTTER = {'PARENT': 'BALL_CUTTER', 'CHILD': 'CHILD_BALL_CUTTER'}
 
 
-def socket_mod_name(index):
-    return f"BJG_Socket_{core.joint_label(index)}"
+def socket_mod_name(index, side='PARENT'):
+    name = f"BJG_Socket_{core.joint_label(index)}"
+    return name + "_Child" if side == 'CHILD' else name
 
 
-def cutout_mod_name(index):
-    return f"BJG_Cutout_{core.joint_label(index)}"
+# extra cutters merged into a ball cutter: role -> (ball cutter role, union modifier name)
+EXTRA_UNIONS = {
+    'CUTOUT': ('BALL_CUTTER', "BJG_CutterUnion_Cutout"),
+    'ENTRY': ('BALL_CUTTER', "BJG_CutterUnion_Entry"),
+    'CHILD_CUTOUT': ('CHILD_BALL_CUTTER', "BJG_CutterUnion_Cutout"),
+    'CHILD_ENTRY': ('CHILD_BALL_CUTTER', "BJG_CutterUnion_Entry"),
+}
+
+
+def link_extra(index, role):
+    """Merge the cutout / entry into its ball cutter (if both exist)."""
+    host_role, mod_name = EXTRA_UNIONS[role]
+    host = core.part(index, host_role)
+    extra = core.part(index, role)
+    if host is not None and extra is not None:
+        set_boolean(host, mod_name, extra, 'UNION')
+
+
+def unlink_extra(index, role):
+    host_role, mod_name = EXTRA_UNIONS[role]
+    host = core.part(index, host_role)
+    if host is not None:
+        remove_modifier(host, mod_name)
 
 
 # ------------------------------------------------------------
@@ -56,26 +88,21 @@ def is_target(obj):
     return obj.type == 'MESH' and not core.is_generated(obj) and not core.is_backup(obj)
 
 
-def targets_using(index, include_cutout=True):
-    names = {socket_mod_name(index)}
-    if include_cutout:
-        names.add(cutout_mod_name(index))
-    return [o for o in bpy.data.objects
-            if is_target(o) and any(m.name in names for m in o.modifiers)]
+def targets_using(index, side=None):
+    """Targets with this joint's socket preview (side None = either side)."""
+    sides = (side,) if side else tuple(SIDE_CUTTER)
+    names = [socket_mod_name(index, s) for s in sides]
+    return [o for o in bpy.data.objects if is_target(o) and any(n in o.modifiers for n in names)]
 
 
-def attach_to_target(target, index, show):
-    """Add this joint's Difference previews to the target. Returns how many were added."""
-    count = 0
-    ball_cutter = core.part(index, 'BALL_CUTTER')
-    if ball_cutter is not None:
-        set_boolean(target, socket_mod_name(index), ball_cutter, 'DIFFERENCE', show)
-        count += 1
-    cutout = core.part(index, 'CUTOUT')
-    if cutout is not None:
-        set_boolean(target, cutout_mod_name(index), cutout, 'DIFFERENCE', show)
-        count += 1
-    return count
+def attach_to_target(target, index, show, side='PARENT'):
+    """Add one side's socket preview to the target (cutout / entry ride along inside the
+    ball cutter). Returns 1 if added."""
+    cutter = core.part(index, SIDE_CUTTER[side])
+    if cutter is None:
+        return 0
+    set_boolean(target, socket_mod_name(index, side), cutter, 'DIFFERENCE', show)
+    return 1
 
 
 # ------------------------------------------------------------
@@ -130,16 +157,23 @@ def backup_target(scene, target):
 
 
 def confirm_male(context, index):
-    """Merge the stem into the ball and delete the stem."""
+    """Merge the stem (double joint: link and child ball) into the ball and delete them.
+    The cutters stay where they are, now as children of the ball."""
     ball = core.part(index, 'BALL')
     stem = core.part(index, 'STEM')
     if ball is None or stem is None:
         return False
+    child = core.part(index, 'CHILD_BALL')
     stem_cutter = core.part(index, 'STEM_CUTTER')
+    child_cutter = core.part(index, 'CHILD_BALL_CUTTER')
+    # evaluated positions, because the link follows the child ball through a constraint
     if stem_cutter is not None and stem_cutter.parent == stem:
-        core.reparent_keep_world(stem_cutter, ball)
-    bake_modifiers(context, ball, [MALE_UNION])
+        core.reparent_keep_evaluated(context, stem_cutter, ball)
+    if child is not None and child_cutter is not None and child_cutter.parent == child:
+        core.reparent_keep_evaluated(context, child_cutter, ball)
+    bake_modifiers(context, ball, [MALE_UNION, CHILD_UNION])
     core.delete_object(stem)
+    core.delete_object(child)
     return True
 
 
@@ -149,10 +183,10 @@ def finalize(context, index):
     targets = targets_using(index)
     if not targets:
         return 0
-    names = [socket_mod_name(index), cutout_mod_name(index)]
+    names = [socket_mod_name(index, side) for side in SIDE_CUTTER]
     for tgt in targets:
         backup_target(context.scene, tgt)
         bake_modifiers(context, tgt, names)
-    for role in ('STEM_CUTTER', 'BALL_CUTTER', 'CUTOUT'):
+    for role in core.CUTTER_ROLES:
         core.delete_object(core.part(index, role))
     return len(targets)

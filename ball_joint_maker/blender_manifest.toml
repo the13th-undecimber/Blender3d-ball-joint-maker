@@ -1,10 +1,11 @@
 schema_version = "1.0.0"
 
 id = "ball_joint_maker"
-version = "2.2.0"
+version = "3.0.0"
 name = "Ball Joint Maker"
 tagline = "Generate ball joints and cut matching sockets into meshes"
 maintainer = "the13th-undecimber"
+website = "https://github.com/the13th-undecimber/Blender3d-ball-joint-maker"
 type = "add-on"
 
 blender_version_min = "4.2.0"

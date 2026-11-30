@@ -22,9 +22,17 @@ ROLE_BASE_NAMES = {
     'BALL_CUTTER': "BJG_BallCutter",
     'STEM_CUTTER': "BJG_StemCutter",
     'CUTOUT': "BJG_Cutout",
+    'ENTRY': "BJG_Entry",
+    # double joints only
+    'CHILD_BALL': "BJG_ChildBall",
+    'CHILD_BALL_CUTTER': "BJG_ChildBallCutter",
+    'CHILD_CUTOUT': "BJG_ChildCutout",
+    'CHILD_ENTRY': "BJG_ChildEntry",
 }
-HELPER_ROLES = ('STEM', 'BALL_CUTTER', 'STEM_CUTTER', 'CUTOUT')  # wireframe display, hidden in renders
-CUTTER_ROLES = ('BALL_CUTTER', 'STEM_CUTTER', 'CUTOUT')          # affected by the preview toggle
+# In a double joint the STEM role is the link between the two balls.
+CUTTER_ROLES = ('BALL_CUTTER', 'STEM_CUTTER', 'CUTOUT', 'ENTRY',
+                'CHILD_BALL_CUTTER', 'CHILD_CUTOUT', 'CHILD_ENTRY')       # affected by the preview toggle
+HELPER_ROLES = ('STEM', 'CHILD_BALL') + CUTTER_ROLES                     # wireframe display, hidden in renders
 
 
 class JointError(Exception):
@@ -208,6 +216,17 @@ def set_parent(child, parent, local=None):
 
 def reparent_keep_world(child, new_parent):
     mw = world_matrix(child)
+    child.parent = new_parent
+    child.matrix_parent_inverse = Matrix.Identity(4)
+    child.matrix_basis = world_matrix(new_parent).inverted() @ mw
+
+
+def reparent_keep_evaluated(context, child, new_parent):
+    """Like reparent_keep_world, but keeps the position after constraints (e.g. a link that
+    follows the child ball with Stretch To)."""
+    depsgraph = context.evaluated_depsgraph_get()
+    depsgraph.update()
+    mw = child.evaluated_get(depsgraph).matrix_world.copy()
     child.parent = new_parent
     child.matrix_parent_inverse = Matrix.Identity(4)
     child.matrix_basis = world_matrix(new_parent).inverted() @ mw

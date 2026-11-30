@@ -40,12 +40,13 @@ class _Base:
 class BJG_OT_generate(_Base, bpy.types.Operator):
     bl_idname = "bjg.generate"
     bl_label = "Generate Joint"
-    bl_description = ("Create a ball joint from the values shown, at the selected object "
-                      "(or the 3D cursor), and make it the edited joint")
+    bl_description = ("Create a ball joint (single or double, as chosen above) from the values shown, "
+                      "at the selected object (or the 3D cursor), and make it the edited joint")
 
     def run(self, context):
         idx = joint.create_joint(context)
-        self.report({'INFO'}, f"{core.joint_label(idx)} created")
+        kind = "double" if joint.is_double(idx) else "single"
+        self.report({'INFO'}, f"{core.joint_label(idx)} created ({kind})")
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -72,6 +73,12 @@ class BJG_OT_generate_hint(bpy.types.Operator):
         col.label(text="After adjusting the shape values, press", icon='INFO')
         col.label(text="[Update Preview] in the \"2) Shape\" header to apply them.")
         col.label(text="The button turns red while changes are not applied.")
+        col.label(text="Shortcut: Ctrl+Shift+U (mouse over the 3D View or sidebar).")
+        idx = joint.edited_index(context.scene)
+        if idx is not None and joint.is_double(idx):
+            col.separator()
+            col.label(text="Double joint: move the child ball with G to set", icon='INFO')
+            col.label(text="its direction and distance (the link follows).")
         self.layout.separator()
         self.layout.prop(self, "dont_show")
 
@@ -138,8 +145,12 @@ class BJG_OT_select_part(_Base, bpy.types.Operator):
 
     which: EnumProperty(items=(
         ('BALL', "Ball", ""),
-        ('STEM', "Stem", ""),
+        ('STEM', "Stem / Link", ""),
         ('CUTOUT', "Cutout", ""),
+        ('ENTRY', "Entry", ""),
+        ('CHILD_BALL', "Child Ball", ""),
+        ('CHILD_CUTOUT', "Child Cutout", ""),
+        ('CHILD_ENTRY', "Child Entry", ""),
     ), default='BALL')
 
     def run(self, context):
@@ -159,20 +170,46 @@ class BJG_OT_select_part(_Base, bpy.types.Operator):
 class BJG_OT_apply_to_target(_Base, bpy.types.Operator):
     bl_idname = "bjg.apply_to_target"
     bl_label = "Preview Socket on Target"
-    bl_description = ("Add the socket (and cutout) to the selected meshes as Boolean modifiers. "
+    bl_description = ("Add the socket (and cutout / entry) to the selected meshes as Boolean modifiers. "
                       "Nothing is applied until Finalize")
 
     all_joints: BoolProperty(default=False, options={'SKIP_SAVE'})
+    side: EnumProperty(items=(
+        ('PARENT', "Parent", "Socket of the (parent) ball"),
+        ('CHILD', "Child", "Double joint: socket of the child ball"),
+    ), default='PARENT', options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, props):
+        if props.all_joints:
+            return "Add the sockets of all single joints to the selected meshes (double joints are skipped)"
+        if props.side == 'CHILD':
+            return "Add the child ball's socket (and child cutout / entry) to the selected meshes"
+        return cls.bl_description
 
     def run(self, context):
-        indices = core.existing_indices() if self.all_joints else [self.edited(context)]
         targets = [o for o in context.selected_objects if booleans.is_target(o)]
         if not targets:
             raise core.JointError("Select the mesh(es) to cut (joint parts are ignored)")
         show = context.scene.bjg.show_preview
-        count = sum(booleans.attach_to_target(t, i, show) for i in indices for t in targets)
+        skipped = []
+        if self.all_joints:
+            indices = []
+            for i in core.existing_indices():
+                (skipped if joint.is_double(i) else indices).append(i)
+            side = 'PARENT'
+        else:
+            indices = [self.edited(context)]
+            side = self.side
+            if side == 'CHILD' and not joint.is_double(indices[0]):
+                raise core.JointError(f"{core.joint_label(indices[0])} is a single joint (no child ball)")
+        count = sum(booleans.attach_to_target(t, i, show, side) for i in indices for t in targets)
         joint.apply_preview_visibility(context.scene)
-        self.report({'INFO'}, f"{count} socket preview(s) added ({_labels(indices)} -> {len(targets)} object(s))")
+        what = "child socket" if side == 'CHILD' else "socket"
+        msg = f"{count} {what} preview(s) added ({_labels(indices) or 'none'} -> {len(targets)} object(s))"
+        if skipped:
+            msg += f"; double joints skipped: {_labels(skipped)} (use the Parent / Child buttons)"
+        self.report({'INFO'}, msg)
         return {'FINISHED'}
 
 
@@ -182,7 +219,8 @@ class BJG_OT_apply_to_target(_Base, bpy.types.Operator):
 class BJG_OT_confirm_male(_Base, bpy.types.Operator):
     bl_idname = "bjg.confirm_male"
     bl_label = "Apply Stem"
-    bl_description = "Merge the edited joint's stem into its ball and delete the stem (the shape can no longer be updated)"
+    bl_description = ("Merge the edited joint's stem into its ball and delete the stem "
+                      "(double joint: the link and child ball). The shape can no longer be updated")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)
